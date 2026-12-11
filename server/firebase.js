@@ -8,8 +8,9 @@ let cachedToken
 async function accessToken() {
   if (cachedToken && cachedToken.expiresAt > Date.now() + 60000) return cachedToken.value
   const path = process.env.GOOGLE_APPLICATION_CREDENTIALS
-  if (!path) throw new Error('Configure GOOGLE_APPLICATION_CREDENTIALS com o caminho da chave de serviço.')
-  const account = JSON.parse(await fs.readFile(path, 'utf8'))
+  const credentials = process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+  if (!path && !credentials) throw new Error('Configure as credenciais da conta de serviço no servidor.')
+  const account = JSON.parse(credentials || await fs.readFile(path, 'utf8'))
   if (account.project_id !== 'sistema-de-lojas-bceb2' || !account.client_email || !account.private_key) {
     throw new Error('A chave de serviço não pertence ao projeto Firebase configurado.')
   }

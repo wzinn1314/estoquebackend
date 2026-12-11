@@ -13,10 +13,7 @@ const secret = process.env.JWT_SECRET || config.jwtSecret;
 const email = (process.env.ADMIN_EMAIL || config.email || '').trim().toLowerCase();
 const suppliedHash = process.env.ADMIN_PASSWORD_HASH || config.passwordHash;
 const fallbackPassword = process.env.ADMIN_PASSWORD;
-if (!secret || secret.length < 32 || !email || (!suppliedHash && !fallbackPassword)) {
-  console.error('Configure JWT_SECRET, ADMIN_EMAIL e ADMIN_PASSWORD_HASH antes de iniciar.');
-  process.exit(1);
-}
+let configError = !secret || secret.length < 32 || !email || (!suppliedHash && !fallbackPassword);
 function makeHash(password, salt) {
   return crypto.scryptSync(password, salt, 64);
 }
@@ -24,11 +21,12 @@ let salt, passwordHash;
 if (suppliedHash) {
   const parts = suppliedHash.split(':');
   if (parts.length !== 2 || !/^[a-f0-9]{32}$/i.test(parts[0]) || !/^[a-f0-9]{128}$/i.test(parts[1])) {
-    throw new Error('Hash da senha inválido.');
+    configError = true;
+  } else {
+    salt = parts[0];
+    passwordHash = Buffer.from(parts[1], 'hex');
   }
-  salt = parts[0];
-  passwordHash = Buffer.from(parts[1], 'hex');
-} else {
+} else if (fallbackPassword) {
   salt = crypto.randomBytes(16).toString('hex');
   passwordHash = makeHash(fallbackPassword, salt);
 }
@@ -71,17 +69,31 @@ function reply(res, status, body, headers = {}) {
   });
   res.end(JSON.stringify(body));
 }
-http.createServer(async (req, res) => {
-  const path = new URL(req.url, 'http://localhost').pathname;
+async function readJson(req, limit) {
+  if (req.body !== undefined) {
+    const body = typeof req.body === 'string' ? req.body : JSON.stringify(req.body);
+    if (Buffer.byteLength(body) > limit) throw new Error('BODY_TOO_LARGE');
+    return JSON.parse(body);
+  }
+  let body = '';
+  for await (const chunk of req) {
+    body += chunk;
+    if (Buffer.byteLength(body) > limit) throw new Error('BODY_TOO_LARGE');
+  }
+  return JSON.parse(body);
+}
+
+async function handler(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const route = url.searchParams.get('route');
+  const path = route ? `/api/${route}` : url.pathname;
+  if (req.method === 'GET' && (path === '/' || path === '/api/health')) {
+    return reply(res, configError ? 503 : 200, { status: configError ? 'configuração incompleta' : 'ok', service: 'estoque-api' });
+  }
+  if (configError) return reply(res, 503, { error: 'Configuração do servidor incompleta.' });
   if (req.method === 'POST' && path === '/api/login') {
-    let data = '';
-    req.on('data', chunk => {
-      data += chunk;
-      if (data.length > 4096) req.destroy();
-    });
-    req.on('end', () => {
       try {
-        const input = JSON.parse(data);
+        const input = await readJson(req, 4096);
         if (!validCredentials(input)) return reply(res, 401, {
           error: 'E-mail ou senha inválidos.'
         });
@@ -90,12 +102,11 @@ http.createServer(async (req, res) => {
         }, {
           'Set-Cookie': cookie(token(), 3600)
         });
-      } catch {
-        reply(res, 400, {
+      } catch (error) {
+        reply(res, error.message === 'BODY_TOO_LARGE' ? 413 : 400, {
           error: 'Requisição inválida.'
         });
       }
-    });
     return;
   }
   if (req.method === 'POST' && path === '/api/logout') return reply(res, 200, {
@@ -116,16 +127,11 @@ http.createServer(async (req, res) => {
     if (!valid(value)) return reply(res, 401, { error: 'Sessão expirada.' });
     try {
       if (req.method === 'GET') return reply(res, 200, await firebase.listProducts());
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-        if (body.length > 16384) return reply(res, 413, { error: 'Produto muito grande.' });
-      }
       let product;
       try {
-        product = JSON.parse(body);
-      } catch {
-        return reply(res, 400, { error: 'JSON inválido.' });
+        product = await readJson(req, 16384);
+      } catch (error) {
+        return reply(res, error.message === 'BODY_TOO_LARGE' ? 413 : 400, { error: 'Dados inválidos.' });
       }
       if (!product || typeof product.id !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(product.id) ||
         !['name', 'sku', 'category', 'store'].every(key => typeof product[key] === 'string' && product[key].trim() && product[key].length <= 200) ||
@@ -144,4 +150,9 @@ http.createServer(async (req, res) => {
   reply(res, 404, {
     error: 'Não encontrado.'
   });
-}).listen(3004, '127.0.0.1', () => console.log('API em http://127.0.0.1:3004'));
+}
+
+module.exports = handler;
+if (require.main === module) {
+  http.createServer(handler).listen(3004, '127.0.0.1', () => console.log('API em http://127.0.0.1:3004'));
+}
